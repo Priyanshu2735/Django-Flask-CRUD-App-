@@ -1,0 +1,200 @@
+📌 models.py
+from datetime import datetime
+from flask_sqlalchemy import SQLAlchemy
+
+db = SQLAlchemy()
+
+class Craft(db.Model):
+    __tablename__ = "crafts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(150), nullable=False)
+    category = db.Column(db.String(100), nullable=False)
+    price = db.Column(db.Float, nullable=False, default=0.0)
+    quantity = db.Column(db.Integer, nullable=False, default=0)
+    description = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def stock_value(self):
+        return self.price * self.quantity
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "name": self.name,
+            "category": self.category,
+            "price": self.price,
+            "quantity": self.quantity,
+            "description": self.description,
+            "created_at": self.created_at.isoformat()
+        }
+
+📌 forms.py
+from flask_wtf import FlaskForm
+from wtforms import StringField, DecimalField, IntegerField, TextAreaField, SubmitField
+from wtforms.validators import DataRequired, NumberRange, Length
+
+class CraftForm(FlaskForm):
+    name = StringField("Name", validators=[DataRequired(), Length(max=150)])
+    category = StringField("Category", validators=[DataRequired(), Length(max=100)])
+    price = DecimalField("Price", validators=[DataRequired(), NumberRange(min=0)], places=2)
+    quantity = IntegerField("Quantity", validators=[DataRequired(), NumberRange(min=0)])
+    description = TextAreaField("Description", validators=[Length(max=1000)])
+    submit = SubmitField("Save")
+
+📌 config.py
+import os
+
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+
+class Config:
+    SECRET_KEY = "dev"  # change in production
+    SQLALCHEMY_DATABASE_URI = "sqlite:///" + os.path.join(BASE_DIR, "instance", "crafts.db")
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    UPLOAD_FOLDER = os.path.join("static", "charts")
+
+📌 app.py
+import os
+from flask import Flask, render_template, redirect, url_for, request, flash, send_file
+from config import Config
+from models import db, Craft
+from forms import CraftForm
+from sqlalchemy import func
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")  # use backend suitable for servers
+import matplotlib.pyplot as plt
+
+
+def create_app():
+    app = Flask(__name__)
+    app.config.from_object(Config)
+
+    # ensure instance + charts folder exist
+    os.makedirs(os.path.join(os.path.dirname(__file__), "instance"), exist_ok=True)
+    os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
+
+    db.init_app(app)
+
+    with app.app_context():
+        db.create_all()
+
+    # ROUTES
+    @app.route("/")
+    def index():
+        q = request.args.get("q", "").strip()
+        page = int(request.args.get("page", 1))
+        per_page = 10
+
+        query = Craft.query
+        if q:
+            query = query.filter(Craft.name.ilike(f"%{q}%") | Craft.category.ilike(f"%{q}%"))
+
+        crafts = query.order_by(Craft.created_at.desc()).paginate(page=page, per_page=per_page, error_out=False)
+        return render_template("list.html", crafts=crafts, q=q)
+
+    @app.route("/craft/new", methods=["GET", "POST"])
+    def create_craft():
+        form = CraftForm()
+        if form.validate_on_submit():
+            craft = Craft(
+                name=form.name.data,
+                category=form.category.data,
+                price=float(form.price.data),
+                quantity=int(form.quantity.data),
+                description=form.description.data
+            )
+            db.session.add(craft)
+            db.session.commit()
+            flash("Craft created.", "success")
+            return redirect(url_for("index"))
+        return render_template("form.html", form=form, title="Add Craft")
+
+    @app.route("/craft/<int:craft_id>")
+    def detail(craft_id):
+        craft = Craft.query.get_or_404(craft_id)
+        return render_template("detail.html", craft=craft)
+
+    @app.route("/craft/<int:craft_id>/edit", methods=["GET", "POST"])
+    def edit_craft(craft_id):
+        craft = Craft.query.get_or_404(craft_id)
+        form = CraftForm(obj=craft)
+        if form.validate_on_submit():
+            craft.name = form.name.data
+            craft.category = form.category.data
+            craft.price = float(form.price.data)
+            craft.quantity = int(form.quantity.data)
+            craft.description = form.description.data
+            db.session.commit()
+            flash("Craft updated.", "success")
+            return redirect(url_for("detail", craft_id=craft.id))
+        return render_template("form.html", form=form, title="Edit Craft")
+
+    @app.route("/craft/<int:craft_id>/delete", methods=["POST"])
+    def delete_craft(craft_id):
+        craft = Craft.query.get_or_404(craft_id)
+        db.session.delete(craft)
+        db.session.commit()
+        flash("Craft deleted.", "info")
+        return redirect(url_for("index"))
+
+    # REPORTS
+    @app.route("/reports")
+    def reports():
+        total_crafts = db.session.query(func.count(Craft.id)).scalar() or 0
+        total_stock_value = db.session.query(func.sum(Craft.price * Craft.quantity)).scalar() or 0.0
+
+        breakdown = (
+            db.session.query(
+                Craft.category,
+                func.count(Craft.id).label("count"),
+                func.sum(Craft.price * Craft.quantity).label("stock_value"),
+            )
+            .group_by(Craft.category)
+            .order_by(func.count(Craft.id).desc())
+            .all()
+        )
+
+        categories = [r[0] for r in breakdown]
+        counts = [int(r[1]) for r in breakdown]
+
+        chart_url = None
+        if categories:
+            fig, ax = plt.subplots(figsize=(6, 4))
+            ax.bar(categories, counts)
+            ax.set_title("Crafts per Category")
+            ax.set_ylabel("Number of Crafts")
+            ax.set_xlabel("Category")
+            plt.xticks(rotation=20, ha="right")
+            plt.tight_layout()
+
+            chart_filename = "category_counts.png"
+            chart_path = os.path.join(app.config["UPLOAD_FOLDER"], chart_filename)
+            fig.savefig(chart_path)
+            plt.close(fig)
+
+            chart_url = url_for("static", filename=f"charts/{chart_filename}")
+
+        return render_template(
+            "report.html",
+            total_crafts=total_crafts,
+            total_stock_value=total_stock_value,
+            breakdown=breakdown,
+            chart_url=chart_url,
+        )
+
+    @app.route("/export/csv")
+    def export_csv():
+        crafts = Craft.query.order_by(Craft.created_at.desc()).all()
+        data = [c.to_dict() for c in crafts]
+        df = pd.DataFrame(data)
+        csv_path = os.path.join("instance", "crafts_export.csv")
+        df.to_csv(csv_path, index=False)
+        return send_file(csv_path, as_attachment=True, download_name="crafts_export.csv")
+
+    return app
+
+
+if __name__ == "__main__":
+    app = create_app()
+    app.run(debug=True)
